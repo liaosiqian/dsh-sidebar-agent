@@ -16,6 +16,25 @@
 
 点击蓝色气泡或数量角标可打开问答列表；点击已归档条目会取消归档并恢复右侧标签。等待回答、等待审批、计划待确认、运行和未读状态优先于装饰图标显示，空闲后自动恢复。
 
+## 0.5.0 会话跳转
+
+在独立侧边栏会话的标题旁，或右侧问答面板顶部，点击 **返回主会话** 即可打开所属主会话。从停靠面板返回时，面板收起，稍后展开仍可继续原问答。
+
+会话链接由 DSH Web 入口和 `#dsh-session=<百分号编码的完整会话 ID>` 组成。在已登录的同一实例中点击或粘贴链接，即可打开对应会话。已归档的会话会提示 **恢复并打开**。正在等待自动归档的问答可选择 **保留并打开**。
+
+### 可选的历史搜索技能
+
+`/history-session-search` 搜索 DSH 历史。普通命中提供 **打开会话**，侧边栏命中同时提供 **打开侧边栏会话** 和 **打开所属主会话**。搜索需要 Python 3，读取压缩日志还需要 `zstd`。
+
+从 [v0.5.0 发布页](https://github.com/liaosiqian/dsh-sidebar-agent/releases/tag/v0.5.0) 下载 `history-session-search.zip`，在下载目录执行以下命令即可安装到用户技能目录。已有同名自定义技能时，可从压缩包取用搜索脚本和链接输出规则。
+
+```sh
+mkdir -p "${DSH_HOME:-$HOME/.dsh}/skills"
+unzip -n history-session-search.zip -d "${DSH_HOME:-$HOME/.dsh}/skills"
+```
+
+在 DSH Web 内运行搜索时，脚本读取 `DSH_WEB_URL`。从普通终端搜索自建实例时，请将该变量设为浏览器实际访问的 Web 入口，包括反向代理的路径前缀。
+
 ## 0.4.0：侧边栏模型与思考程度独立配置
 
 在 **设置 → 侧边栏 Agent** 中选择新建侧边栏的默认策略：
@@ -180,7 +199,7 @@ https://github.com/liaosiqian/dsh-sidebar-agent.git
 需要固定版本时使用 tag：
 
 ```text
-https://github.com/liaosiqian/dsh-sidebar-agent.git#v0.4.0
+https://github.com/liaosiqian/dsh-sidebar-agent.git#v0.5.0
 ```
 
 也可以让 Agent 执行：

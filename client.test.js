@@ -42,7 +42,7 @@ function fixture(rows = [], { nativeQuote = false, nativeSlot = true, interactio
     values[threadsPrefix + parentId] = JSON.stringify(next);
     emitStorage(null, threadsPrefix + parentId);
   };
-  const page = ({ tabs: initialTabs = [], mainView = [], phase = 'ready' } = {}) => {
+  const page = ({ tabs: initialTabs = [], mainView = [], phase = 'ready', url = 'http://dsh.example/' } = {}) => {
     const timers = new Map();
     const events = new Map();
     const disposers = [];
@@ -65,9 +65,32 @@ function fixture(rows = [], { nativeQuote = false, nativeSlot = true, interactio
     let nextTimer = 0;
     let module;
     let closeHandler;
+    const workspaces = observable({ phase, archivedSessionIds: [] });
+    const navigated = [];
+    const restored = [];
+    const mounted = observable(parentId);
+    let dockExpanded = true;
+    let navigation = new AbortController();
+    const location = new URL(url);
     const instance = {
-      tabs, list, interactions, drafts, insertions, nativeQuotes,
+      tabs, list, workspaces, mounted, navigated, restored, location, interactions, drafts, insertions, nativeQuotes,
+      get dockExpanded() { return dockExpanded; },
+      beginNavigation() { navigation.abort(); navigation = new AbortController(); return navigation.signal; },
       registrationOptions,
+      linkNotice() {
+        const props = { useSessionAccess: () => true };
+        return registrations.get('sidebar-agent-session-link')(props);
+      },
+      follow(href, { collapseDock = false, parentLink = false, ...modifiers } = {}) {
+        let prevented = false;
+        const anchor = Object.assign(new URL(href, location), {
+          dataset: { collapseDock: String(collapseDock) },
+          hasAttribute: (name) => name === 'data-sidebar-agent-parent' && parentLink,
+        });
+        this.emit('click', { target: { closest: () => anchor }, button: 0, ...modifiers,
+          preventDefault() { prevented = true; }, stopPropagation() {} });
+        return prevented;
+      },
       blockQuote(value) { quoteBlocked = value; },
       setTargetSession(value) { targetSession = value; },
       render(name, props = {}) { return registrations.get(name)?.(props); },
@@ -167,9 +190,11 @@ function fixture(rows = [], { nativeQuote = false, nativeSlot = true, interactio
           return () => { injection.dispose?.(); slotInjections.delete(injection); };
         },
         register(options, component) {
+          const key = options.id ?? options.name;
+          registrations.set(key, component);
           registrations.set(options.name, component);
           registrationOptions.set(options.name, options);
-          return () => { registrations.delete(options.name); registrationOptions.delete(options.name); };
+          return () => { registrations.delete(key); registrations.delete(options.name); registrationOptions.delete(options.name); };
         },
       },
       sessions: {
@@ -182,10 +207,20 @@ function fixture(rows = [], { nativeQuote = false, nativeSlot = true, interactio
           return sessionId;
         },
       },
+      workspaces: { list: workspaces },
+      layout: { beginNavigation: () => instance.beginNavigation() },
+      uiWorkspace: {
+        openSession(id) { navigated.push(id); mounted.set(id); },
+        async unarchiveSession(id) {
+          restored.push(id);
+          workspaces.set({ phase: 'ready', archivedSessionIds: workspaces.getSnapshot().archivedSessionIds.filter((item) => item !== id) });
+        },
+      },
       sidebarRight: {
+        mounted, toggleExpanded() { dockExpanded = !dockExpanded; },
         openTabs: tabs,
         registerCloseHandler(_kind, handler) { closeHandler = handler; return () => { closeHandler = undefined; }; },
-        isExpanded: () => true,
+        isExpanded: () => dockExpanded,
         tabsIn: (id) => tabs.getSnapshot().filter((tab) => tab.sessionId === id),
         openTabIn(id, kind, { params }) { tabs.set([...tabs.getSnapshot(), { ...tabFor(params.childId), sessionId: id, kind }]); },
       },
@@ -200,10 +235,11 @@ function fixture(rows = [], { nativeQuote = false, nativeSlot = true, interactio
       useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
     };
     runInNewContext(clientSource, {
-      console, URL, btoa, atob,
+      console, URL, btoa, atob, queueMicrotask,
       requestAnimationFrame(callback) { const id = ++nextTimer; timers.set(id, callback); return id; },
       crypto: { randomUUID: () => `question-${++nextId}` },
       window: {
+        location, history: { replaceState(_state, _title, url) { location.href = new URL(url, location).href; } },
         localStorage,
         __ModuleLoader__: { load(value) { module = value; } },
         confirm: () => confirmNew,
@@ -216,6 +252,8 @@ function fixture(rows = [], { nativeQuote = false, nativeSlot = true, interactio
         removeEventListener(type, listener) { events.get(type)?.delete(listener); },
       },
       document: {
+        addEventListener(type, listener) { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); },
+        removeEventListener(type, listener) { events.get(type)?.delete(listener); },
         baseURI: 'http://dsh.example/', head: { appendChild() {} }, querySelectorAll: () => [],
         createElement: () => ({ setAttribute() {}, remove() {} }),
       },
@@ -225,6 +263,7 @@ function fixture(rows = [], { nativeQuote = false, nativeSlot = true, interactio
         requests.push(request);
         if (request.action === 'open' && openGate) await openGate;
         return { ok: true, async json() {
+          if (request.action === 'list') return { ok: true, value: { items: readRows().map(row => ({ childId: row.id, state: row.archiveState ?? 'open' })) } };
           return { ok: true, value: { state: request.action === 'close' ? 'archived' : 'open' } };
         } };
       },
@@ -243,6 +282,127 @@ function fixture(rows = [], { nativeQuote = false, nativeSlot = true, interactio
 }
 
 const closes = (f) => f.requests.filter((request) => request.action === 'close');
+const sidebarId = `session-sb-${Buffer.from(parentId).toString('base64url')}.question`;
+const sessionLink = (id) => `http://dsh.example/#dsh-session=${encodeURIComponent(id)}`;
+function restoreFromNotice(page) {
+  const action = page.linkNotice().props.children[1];
+  return action.type(action.props).props.onClick();
+}
+
+test('a cold history link waits for both catalogs and wins over startup selection', async () => {
+  const page = fixture([{ id: sidebarId }]).page({ phase: 'pending', url: sessionLink(sidebarId) });
+  await page.flush();
+  assert.deepEqual(page.navigated, []);
+  page.setPhase('ready');
+  await page.flush();
+  assert.deepEqual(page.navigated, []);
+  page.workspaces.set({ phase: 'ready', archivedSessionIds: [] });
+  page.mounted.set('previous-selection');
+  await page.flush();
+  assert.deepEqual(page.navigated, [sidebarId]);
+  assert.equal(page.mounted.getSnapshot(), sidebarId);
+  assert.equal(page.location.hash, '');
+  page.dispose();
+});
+
+test('the standalone sidebar header returns to the encoded parent without a local shortcut', async () => {
+  const f = fixture([{ id: sidebarId }]);
+  const page = f.page();
+  const entry = page.render('conversation.session.header.actions', { sessionId: sidebarId });
+  const link = entry.type(entry.props);
+  assert.equal(link.type, 'a');
+  assert.equal(link.props.href, sessionLink(parentId));
+  assert.deepEqual(Array.from(link.props.children), ['返回主会话']);
+  page.follow(link.props.href);
+  await page.flush();
+  assert.deepEqual(page.navigated, [parentId]);
+  assert.equal(page.dockExpanded, true);
+  page.follow(link.props.href, { parentLink: true, collapseDock: true });
+  await page.flush();
+  assert.equal(page.dockExpanded, false);
+  assert.equal(f.requests.length, 0);
+  page.dispose();
+});
+
+test('history links only intercept the current app and an ordinary activation', async () => {
+  const page = fixture().page();
+  for (const url of ['https://other.example/#dsh-session=session-parent', 'http://dsh.example/other/#dsh-session=session-parent', '#unrelated']) {
+    assert.equal(page.follow(url), false);
+  }
+  for (const modifiers of [{ ctrlKey: true }, { metaKey: true }, { button: 1 }]) {
+    assert.equal(page.follow(sessionLink(parentId), modifiers), false);
+  }
+  assert.equal(page.follow(sessionLink(parentId)), true);
+  await page.flush();
+  assert.deepEqual(page.navigated, [parentId]);
+  page.dispose();
+  assert.equal(page.follow(sessionLink(parentId)), false);
+  assert.equal(page.workspaces.listenerCount, 0);
+});
+
+test('an unknown session or malformed fragment gives a dismissible notice without selecting a fallback', async () => {
+  const page = fixture().page();
+  for (const [hash, text] of [['#dsh-session=missing', '找不到'], ['#dsh-session=%GG', '链接无效']]) {
+    page.location.hash = hash;
+    page.emit('hashchange');
+    await page.flush();
+    const notice = page.linkNotice();
+    assert.ok(notice.props.children[0].props.children[0].includes(text));
+    notice.props.children[2].props.onClick();
+    assert.equal(page.location.hash, '');
+    assert.equal(page.linkNotice(), null);
+  }
+  assert.deepEqual(page.navigated, []);
+  page.dispose();
+});
+
+test('restoring a historical sidebar waits for the workspace archive stream and opens once', async () => {
+  const f = fixture([{ id: sidebarId, archiveState: 'archived' }]);
+  const page = f.page();
+  page.workspaces.set({ phase: 'ready', archivedSessionIds: [sidebarId] });
+  page.follow(sessionLink(sidebarId));
+  await page.flush();
+  assert.deepEqual(f.requests, []);
+  await restoreFromNotice(page);
+  await page.flush();
+  assert.deepEqual(f.requests.map(r => r.action), ['open']);
+  assert.deepEqual(page.navigated, []);
+  assert.ok(page.linkNotice().props.children[0].props.children[0].includes('正在恢复'));
+  page.workspaces.set({ phase: 'ready', archivedSessionIds: [] });
+  await page.flush();
+  assert.deepEqual(page.navigated, [sidebarId]);
+  assert.equal(page.linkNotice(), null);
+  page.dispose();
+});
+
+test('native navigation or another page restoring an archive never grants a pending jump', async () => {
+  const page = fixture().page();
+  page.workspaces.set({ phase: 'ready', archivedSessionIds: [parentId] });
+  page.follow(sessionLink(parentId));
+  await page.flush();
+  page.workspaces.set({ phase: 'ready', archivedSessionIds: [] });
+  await page.flush();
+  assert.deepEqual(page.navigated, []);
+  page.beginNavigation();
+  await restoreFromNotice(page);
+  assert.deepEqual(page.restored, []);
+  assert.deepEqual(page.navigated, []);
+  page.dispose();
+});
+
+test('an impending archive requires an explicit keep action and only opens the matched sidebar', async () => {
+  const f = fixture([{ id: sidebarId, hidden: true, archiveState: 'pending' }]);
+  const page = f.page();
+  page.follow(sessionLink(sidebarId));
+  await page.flush();
+  assert.deepEqual(f.requests.map(r => r.action), ['list']);
+  assert.ok(page.linkNotice().props.children[0].props.children[0].includes('任务结束后归档'));
+  await restoreFromNotice(page);
+  await page.flush();
+  assert.deepEqual(f.requests.map(r => r.action), ['list', 'open']);
+  assert.deepEqual(page.navigated, [sidebarId]);
+  page.dispose();
+});
 
 test('a second page never closes a new child while its create/open request is pending', async () => {
   const f = fixture();

@@ -54,6 +54,184 @@ function sessionTitle(list, id) {
   return typeof value === 'string' ? value : typeof value?.title === 'string' ? value.title : list.byId[id]?.title ?? '';
 }
 
+const SESSION_LINK = '#dsh-session=';
+const LINKS_NS = 'sidebarAgent.navigation';
+const linkText = {
+  zh: { parent: '返回主会话', loading: '正在加载会话…', missing: '在此 DSH 实例中找不到这个会话', invalid: '会话链接无效', archived: '会话已归档', pendingArchive: '此问答将在任务结束后归档', restore: '恢复并打开', keep: '保留并打开', restoring: '正在恢复…', close: '关闭', failed: '打开会话失败' },
+  en: { parent: 'Back to main chat', loading: 'Loading session…', missing: 'Session not found in this DSH instance', invalid: 'Invalid session link', archived: 'Session is archived', pendingArchive: 'This question will be archived when its work finishes', restore: 'Restore and open', keep: 'Keep and open', restoring: 'Restoring…', close: 'Dismiss', failed: 'Could not open session' },
+};
+
+function sessionHref(id) {
+  const base = new URL(document.baseURI);
+  return `${base.origin}${base.pathname}${SESSION_LINK}${encodeURIComponent(id)}`;
+}
+
+function ParentSessionLink({ parentId, collapseDock = false }) {
+  useQuestionLocale();
+  const label = ctx.locale.bind(LINKS_NS)('parent');
+  return React.createElement('a', {
+    className: 'dsh-sa-btn dsh-sa-parent-link', href: sessionHref(parentId),
+    'data-sidebar-agent-parent': parentId, 'data-collapse-dock': collapseDock || undefined,
+  }, label);
+}
+
+/** Consume just our fragment. Pasted URLs and Markdown links use the same native navigation. */
+function startSessionLinks(context) {
+  const sessions = context.sessions.list;
+  const workspaces = context.workspaces.list;
+  const listeners = new Set();
+  let pending = null;
+  let notice = null;
+  const publish = (next) => { notice = next; for (const listener of listeners) listener(); };
+  const subscribe = (listener) => { listeners.add(listener); return () => listeners.delete(listener); };
+  const complete = () => {
+    if (pending?.hash && window.location.hash === pending.hash) {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+    }
+    pending = null;
+    publish(null);
+  };
+  const open = () => {
+    if (!pending || pending.restoring || pending.archiveCheck === 'checking') return;
+    if (pending.navigation?.aborted) { complete(); return; }
+    if (notice && !['loading', 'restoring'].includes(notice.text)) return;
+    const { id, parentLink, collapseDock } = pending;
+    if (!id) { publish({ text: 'invalid' }); return; }
+    const list = sessions.getSnapshot();
+    const workspace = workspaces.getSnapshot();
+    if (list.phase !== 'ready' || workspace.phase !== 'ready') {
+      if (notice?.text !== 'loading') publish({ text: 'loading', id });
+      return;
+    }
+    if (!Object.hasOwn(list.byId, id) && !context.sessions.subagentAddress?.(id)) {
+      publish({ text: 'missing', id }); return;
+    }
+    const archived = workspace.archivedSessionIds.includes(id);
+    const parent = parentOf(id);
+    if (parent && !archived && !pending.archiveCheck) {
+      const current = pending;
+      current.archiveCheck = 'checking';
+      current.navigation = context.layout.beginNavigation();
+      // A closed sidebar may still be running and absent from the native archive set.
+      void questionOperation('list', parent, { id }).then(({ items }) => {
+        current.archiveCheck = items?.find((item) => item.childId === id)?.state ?? 'open';
+      }, () => {
+        current.archiveCheck = readThreads(parent).find((item) => item.id === id)?.archiveState ?? 'open';
+      }).then(() => { if (pending === current) scheduleOpen(); });
+      return;
+    }
+    if (archived || pending.archiveCheck === 'pending') {
+      if (notice?.text !== 'restoring') {
+        pending.navigation ??= context.layout.beginNavigation();
+        publish({ text: archived ? 'archived' : 'pendingArchive', id, label: sessionTitle(list, id) });
+      }
+      return;
+    }
+    try {
+      const right = context.sidebarRight;
+      const parentOnScreen = parentLink && right.mounted.getSnapshot() === id;
+      const collapse = parentOnScreen && collapseDock && right.isExpanded();
+      context.uiWorkspace.openSession(id);
+      if (collapse) right.toggleExpanded();
+      if (parentOnScreen) {
+        const scope = context.sessions.scope?.(id);
+        if (scope) context.get('conversation')?.input?.for?.(scope)?.focus?.();
+      }
+      complete();
+    } catch (error) { publish({ text: 'failed', id, detail: String(error?.message ?? error) }); }
+  };
+  // Catalog notifications can nest inside DSH's startup selection. Let it finish first.
+  let scheduled = false;
+  const scheduleOpen = () => {
+    if (!pending || scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => { scheduled = false; open(); });
+  };
+  const request = (fragment, { hash = null, collapseDock = false, parentLink = false } = {}) => {
+    let id;
+    try { id = decodeURIComponent(fragment.slice(SESSION_LINK.length)); } catch { /* malformed URL */ }
+    pending = { id, hash, collapseDock, parentLink };
+    publish(null);
+    scheduleOpen();
+  };
+  const fromLocation = () => {
+    const hash = window.location.hash;
+    if (hash.startsWith(SESSION_LINK)) request(hash, { hash });
+    else if (pending?.hash) complete();
+  };
+  const fromAnchor = (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    const anchor = event.target?.closest?.('a[href]');
+    if (typeof anchor?.hash !== 'string' || !anchor.hash.startsWith(SESSION_LINK) || anchor.hasAttribute('download')) return;
+    const base = new URL(document.baseURI);
+    if (anchor.origin !== base.origin || anchor.pathname !== base.pathname || anchor.search) return;
+    event.preventDefault();
+    event.stopPropagation();
+    complete();
+    request(anchor.hash, { collapseDock: anchor.dataset.collapseDock === 'true', parentLink: anchor.hasAttribute('data-sidebar-agent-parent') });
+  };
+  const restore = async () => {
+    if (!pending || !['archived', 'pendingArchive'].includes(notice?.text)) return;
+    const current = pending;
+    const previous = notice;
+    const { id } = current;
+    if (current.navigation?.aborted) { complete(); return; }
+    current.navigation = context.layout.beginNavigation();
+    current.restoring = true;
+    publish({ ...previous, text: 'restoring' });
+    try {
+      const parent = parentOf(id);
+      if (parent) await questionOperation('open', parent, { id });
+      else await context.uiWorkspace.unarchiveSession(id);
+      if (pending !== current) return;
+      current.restoring = false;
+      current.archiveCheck = 'open';
+      // The Host response and the workspace archive stream arrive independently.
+      scheduleOpen();
+    } catch (error) {
+      if (pending === current) {
+        current.restoring = false;
+        current.navigation = null;
+        publish({ ...previous, detail: String(error?.message ?? error) });
+      }
+    }
+  };
+  function RestoreAction({ value, useSessionAccess }) {
+    const allowed = useSessionAccess(value.id, 'workspace/unarchiveSession');
+    return allowed && React.createElement('button', { type: 'button', onClick: restore },
+      context.locale.bind(LINKS_NS)(value.text === 'pendingArchive' ? 'keep' : 'restore'));
+  }
+  function LinkNotice({ useSessionAccess }) {
+    const value = React.useSyncExternalStore(subscribe, () => notice);
+    useQuestionLocale();
+    const t = context.locale.bind(LINKS_NS);
+    const ref = React.useRef(null);
+    const visible = value !== null;
+    React.useEffect(() => {
+      if (visible) ref.current?.showPopover?.();
+    }, [visible]);
+    if (!value) return null;
+    return React.createElement('div', { ref, className: 'dsh-sa-link-notice', popover: 'manual', role: 'status' },
+      React.createElement('span', null, [t(value.text), value.label || value.id, value.detail].filter(Boolean).join(' · ')),
+      ['archived', 'pendingArchive'].includes(value.text) && React.createElement(RestoreAction, { value, useSessionAccess }),
+      React.createElement('button', { type: 'button', onClick: complete }, t('close')));
+  }
+  const detach = context.slots.inject('shell.overlay', () => context.slots.register({
+    name: 'shell.overlay', id: 'sidebar-agent-session-link', order: 91,
+  }, LinkNotice));
+  const stopSessions = sessions.subscribe(scheduleOpen);
+  const stopWorkspaces = workspaces.subscribe(scheduleOpen);
+  window.addEventListener('hashchange', fromLocation);
+  document.addEventListener('click', fromAnchor, true);
+  fromLocation();
+  return () => {
+    pending = null;
+    window.removeEventListener('hashchange', fromLocation);
+    document.removeEventListener('click', fromAnchor, true);
+    stopWorkspaces(); stopSessions(); detach();
+  };
+}
+
 const CSS = `
 .dsh-sa-model-settings{width:100%;min-width:0;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}
 .dsh-sa-model-settings h2{font:inherit;font-weight:600;margin:0 0 12px}
@@ -75,6 +253,10 @@ const CSS = `
 .dsh-sa-history-text{display:inline}
 .dsh-sa-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .dsh-sa-btn:disabled{opacity:.45;cursor:default}
+.dsh-sa-parent-link{text-decoration:none}
+.dsh-sa-parent-link:focus-visible,.dsh-sa-link-notice button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
+.dsh-sa-link-notice{position:fixed;inset: auto 12px 24px;margin:0 auto;width:max-content;max-width:calc(100% - 24px);box-sizing:border-box;display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:9px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-2);box-shadow:var(--dsw-elevation-panel);color:var(--dsw-alias-label-primary);font-size:13px;overflow-wrap:anywhere;pointer-events:auto}
+.dsh-sa-link-notice button{font:inherit;color:var(--dsw-alias-state-business-primary);border:0;border-radius:var(--dsw-radius-sm);background:transparent;cursor:pointer}
 .dsh-sa-notice{height:100%;display:flex;align-items:center;justify-content:center;padding:24px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;text-align:center}
 .dsh-sa-error{color:var(--dsw-alias-state-error-primary)}
 .dsh-sa-intro{flex:0 0 auto;box-sizing:border-box;display:flex;align-items:baseline;gap:6px;padding:7px 12px;border-bottom:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
@@ -459,14 +641,18 @@ function startQuestionSync() {
 }
 
 function parentOf(childId) {
+  if (typeof childId !== 'string') return undefined;
+  if (childId.startsWith('session-sb-')) {
+    const match = /^session-sb-([\w-]+)\.(.+)$/.exec(childId);
+    if (!match) return undefined;
+    try {
+      const parent = atob(match[1].replace(/-/g, '+').replace(/_/g, '/'));
+      if (!parent || encodeParentId(parent) !== match[1]) return undefined;
+      return parent.startsWith('session-') || storageGet(CHILD_PREFIX + childId) === parent ? parent : undefined;
+    } catch { return undefined; }
+  }
   const stored = storageGet(CHILD_PREFIX + childId);
-  if (stored !== null) return stored;
-  if (typeof childId !== 'string' || !childId.startsWith('session-sb-')) return undefined;
-  try {
-    const encoded = childId.slice(11).split('.')[0].replace(/-/g, '+').replace(/_/g, '/');
-    const parent = atob(encoded);
-    return parent.startsWith('session-') ? parent : undefined;
-  } catch { return undefined; }
+  return stored && stored !== childId ? stored : undefined;
 }
 
 /**
@@ -1677,23 +1863,23 @@ function SidebarAgentTitle({ useTabInfo }) {
   );
 }
 
-function SidebarAgentPaneActions({ parentId }) {
+function SidebarAgentPaneActions({ parentId, collapseDock }) {
   const list = useSessionList();
   const threads = useThreadList(parentId);
   const cwd = list.byId[parentId]?.cwd;
   const preset = list.projectionsBySession?.[parentId]?.values?.agentPreset;
 
-  if (threads.length === 0) return null;
   return React.createElement(
     'div',
     { className: 'dsh-sa-pane-bar', 'data-sidebar-agent-pane-actions': '' },
-    React.createElement(SidebarAgentHistory, {
+    React.createElement(ParentSessionLink, { parentId, collapseDock }),
+    threads.length > 0 && React.createElement(SidebarAgentHistory, {
       parentId,
       fixed: true,
       direction: 'down',
       align: 'right',
     }),
-    React.createElement(SidebarAgentQuote, {
+    threads.length > 0 && React.createElement(SidebarAgentQuote, {
       parentId,
       threads,
       cwd,
@@ -2039,10 +2225,10 @@ function SidebarAgentSelectionToolbar({ inputActions, sessionId }) {
 }
 
 function SidebarAgentTab({ useTabInfo, SessionProvider, renderSlot }) {
-  const { tab } = useTabInfo();
+  const { tab, panel } = useTabInfo();
   const record = tabRecord(tab);
   const childId = record?.childId;
-  const parentId = record?.parentId;
+  const parentId = parentOf(childId) ?? record?.parentId;
   const list = useSessionList();
   const rootRef = React.useRef(null);
 
@@ -2127,7 +2313,7 @@ function SidebarAgentTab({ useTabInfo, SessionProvider, renderSlot }) {
     'div',
     { ref: rootRef, className: 'dsh-sa-root', 'data-sidebar-agent': childId },
     parentId !== undefined
-      ? React.createElement(SidebarAgentPaneActions, { parentId })
+      ? React.createElement(SidebarAgentPaneActions, { parentId, collapseDock: !panel?.isFloating })
       : null,
     blank
       ? React.createElement(
@@ -2337,9 +2523,9 @@ function SidebarAgentCreateAction({ sessionId }) {
   const openTabs = useOpenSidebarTabs();
   const [creating, setCreating] = React.useState(false);
   const [createError, setCreateError] = React.useState(null);
-  const hidden = origin === 'subagent' || parentOf(sessionId) !== undefined;
-
-  if (hidden) return null;
+  if (origin === 'subagent') return null;
+  const parentId = parentOf(sessionId);
+  if (parentId) return React.createElement(ParentSessionLink, { parentId });
 
   const hasOpenTab = openTabs.some((tab) => tab.sessionId === sessionId && tab.kind === KIND);
 
@@ -2585,6 +2771,8 @@ window.__ModuleLoader__.load({
       context.effect(() => installStyle(), 'sidebar-agent: styles');
       context.effect(() => startModelSettings(context), 'sidebar-agent: model settings page');
       context.effect(() => context.locale.register(QUESTIONS_NS, questionText), 'sidebar-agent: question language');
+      context.effect(() => context.locale.register(LINKS_NS, linkText), 'sidebar-agent: navigation language');
+      context.effect(() => startSessionLinks(context), 'sidebar-agent: session links');
       context.effect(() => context.locale.register(SELECTION_NS, selectionText), 'sidebar-agent: selection language');
       context.effect(() => startSelectionIntegration(context), 'sidebar-agent: native quote integration');
       context.effect(() => () => dismissQuestionMenu(), 'sidebar-agent: dismiss questions');
@@ -2666,7 +2854,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['sessions', 'slots', 'sidebarRight', 'uiWorkspace', 'locale'],
+      inject: ['sessions', 'slots', 'sidebarRight', 'uiWorkspace', 'workspaces', 'layout', 'locale'],
       apply,
     };
   },
