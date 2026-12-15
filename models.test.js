@@ -264,3 +264,18 @@ test('read-only and disposed settings editor never submits a write', async () =>
   await controller.load(); controller.edit({ mode: 'parent' }); await controller.save();
   assert.equal(writes, 0); controller.dispose();
 });
+
+test('catalog supports DSH 0.3 modelController and direct ctx.llm fallback', async () => {
+  const f = fixture();
+  delete f.ctx.sessionController.modelCatalog;
+  const fromModelController = { ...catalog, default: B };
+  f.ctx.modelController = { catalog: async () => fromModelController };
+  assert.deepEqual(await f.models.run({ action: 'catalog' }), fromModelController);
+
+  delete f.ctx.modelController;
+  f.ctx.agentDefaultModel = { currentSelection: () => A };
+  const built = await f.models.run({ action: 'catalog' });
+  assert.deepEqual(built.default, A);
+  assert.equal(built.groups.length, 1);
+  assert.equal(built.groups[0].models.length, 3);
+});

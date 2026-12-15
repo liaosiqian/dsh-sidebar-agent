@@ -64,7 +64,11 @@ export class SidebarModels {
   async initialize({ agent, source, signal }) {
     const parentId = this.parentOf(agent.id);
     if (!parentId || source !== 'startup' || agent.session.header.isSeeded || agent.session.firstLiveSeq !== 0) return;
-    const recorded = this.ctx.sessionProjections.snapshot(agent.session, ['modelSelection']).values.modelSelection;
+    const proj = this.ctx.sessionProjections;
+    const snap = typeof proj?.getProjections === 'function'
+      ? proj.getProjections(agent.session, ['modelSelection'])
+      : proj.snapshot(agent.session, ['modelSelection']);
+    const recorded = snap?.values?.modelSelection;
     if (recorded?.next || recorded?.lastUsed) return;
     const defaults = structuredClone(this.config.modelDefaults.get());
     if (defaults.mode === 'dsh') return;
@@ -91,9 +95,50 @@ export class SidebarModels {
     return operation;
   }
 
+  async catalog() {
+    const modelController = this.ctx.get?.('modelController') ?? this.ctx.modelController;
+    if (typeof modelController?.catalog === 'function') return modelController.catalog();
+    if (typeof this.ctx.sessionController?.modelCatalog === 'function') return this.ctx.sessionController.modelCatalog();
+    const defaultModel = this.ctx.get?.('agentDefaultModel')?.currentSelection?.() ?? this.ctx.agentDefaultModel?.currentSelection?.();
+    const providers = this.ctx.llm.listProviders();
+    const results = await Promise.all(providers.map(async (provider) => {
+      try {
+        const models = await this.ctx.llm.listModels(provider.id);
+        const entries = await Promise.all(models.map(async (model) => {
+          const resolved = await this.ctx.llm.resolveModelInfo(provider.id, model.id);
+          const reasoning = resolved?.reasoning === undefined ? undefined : {
+            efforts: resolved.reasoning.efforts.map((effort) => ({
+              id: effort.id,
+              name: effort.name,
+              ...(effort.description === undefined ? {} : { description: effort.description }),
+            })),
+            ...(resolved.reasoning.defaultEffort === undefined ? {} : { defaultEffort: resolved.reasoning.defaultEffort }),
+          };
+          return {
+            id: model.id,
+            name: model.name,
+            ...(model.description === undefined ? {} : { description: model.description }),
+            ...(reasoning === undefined ? {} : { reasoning }),
+            ...(model.badge === undefined ? {} : { badge: model.badge }),
+          };
+        }));
+        return { kind: 'group', group: { id: provider.id, name: provider.name ?? provider.id, models: entries } };
+      } catch (error) {
+        return { kind: 'failure', failure: { id: provider.id, name: provider.name ?? provider.id, message: error instanceof Error ? error.message : String(error) } };
+      }
+    }));
+    const groups = results.filter((item) => item.kind === 'group').map((item) => item.group).filter((group) => group.models.length > 0);
+    return {
+      ...(defaultModel ? { default: { ...defaultModel } } : {}),
+      routableProviders: groups.map((group) => group.id),
+      groups,
+      failures: results.filter((item) => item.kind === 'failure').map((item) => item.failure),
+    };
+  }
+
   async run(input) {
     switch (input?.action) {
-      case 'catalog': return this.ctx.sessionController.modelCatalog();
+      case 'catalog': return this.catalog();
       case 'settings': return this.settings();
       case 'configure': return this.configure(input.defaults, input.expectedRevision);
       case 'select': return this.select(input.sessionId, input.selection);
